@@ -77,3 +77,19 @@ follow it; it's short and precise for a reason.
 - Every new function that isn't pure I/O plumbing should get a hermetic unit
   test (monkeypatched paths/network, no real filesystem or account state) —
   follow the existing pattern in `tests/test_cli.py`.
+
+## The adherence kernel (`src/claude_usage_governor/adhere.py`)
+
+The second tool in this package: one hook script that routes every Claude Code event to the rules of the repository it
+touches, wherever the session was started. Read its module docstring first: the four layers (kernel, a repository's
+`.claude/contract.toml`, the repository's own checks, evidence of test runs), the gates (edit, commit, land, stop, prompt)
+and the hard stops are all set out there. This repository's own contract is `.claude/contract.toml`.
+
+- Wire it with four hook entries in `~/.claude/settings.json` (PreToolUse on `Write|Edit|NotebookEdit|MultiEdit|Bash|PowerShell|Agent|Task|Workflow`
+  -> `python adhere.py pre`; PostToolUse on the edit and shell tools -> `post`; Stop -> `stop`; UserPromptSubmit -> `prompt`).
+  It replaces the `--hook` entry: plan headroom is read at fan-out calls only. Same rule as the hook: confirm with the user first.
+- `python adhere.py install <repo>` writes the git-hook backstop (pre-commit, pre-push) into a repository's shared hooks
+  folder; it enforces only when CLAUDECODE is 1, never overwrites a hook it did not write, and refuses when core.hooksPath is set.
+- Unlike `--hook`, commit and land **fail closed**: a broken check, contract or kernel blocks a commit or a landing (an
+  edit, a stop and a prompt still fail open). Evidence hashing writes nothing to the repository (no index, no object).
+- Tests: `tests/test_adhere.py`, hermetic (temporary git repositories, stand-in checks).

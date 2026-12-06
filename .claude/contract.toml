@@ -1,0 +1,15 @@
+# The adherence contract for this repository itself (see src/claude_usage_governor/adhere.py for what each key means).
+# The kernel and this contract change only with the owner's approval.
+protect = ["src/claude_usage_governor/adhere.py", ".claude/settings.json"]
+
+[repo]
+name = "claude-usage-governor"
+land = ["master"]
+
+[tiers.light]                     # hermetic unit tests: no network, no account (seconds)
+run = "pytest"
+match = '(^|[\s;&|])(python\s+-m\s+)?pytest\b'
+pass = '\b\d+ passed\b'
+fail = '\b\d+ (failed|error|errors)\b'
+due = "commit"
+when = ["*.py", "pyproject.toml"]
