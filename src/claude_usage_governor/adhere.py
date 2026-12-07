@@ -60,7 +60,8 @@ EDITS = ("Write", "Edit", "NotebookEdit", "MultiEdit")
 CHECK_TIMEOUT = 120
 BANDS = ((50, "fan out freely"), (25, "halve the fan-out"), (10, "one agent at a time"), (0, "no subagents"))
 
-# Each matches a use in a command, not a mention in text (a heredoc or a message that names the flag is not a bypass).
+# A bypass is a use in a command, not a mention in text: the command is read as a shell reads it (bypass(), below). These
+# plain patterns are only the fallback for a command that cannot be read so (unbalanced quotes), where refusing is the safe side.
 BYPASS = [
     (re.compile(r"\bgit\b[^|;&\n]*\s--no-verify\b"), "--no-verify skips the repository's gates"),
     (re.compile(r"\bgit\b[^|;&\n]*\bcommit\b(?:\s+-[a-zA-Z]+)*\s+-[a-zA-Z]*n\b"), "commit -n skips the repository's gates"),
@@ -71,6 +72,157 @@ BYPASS = [
                 r"|\$env:CLAUDECODE\s*=|Remove-Item\s+env:\\?CLAUDECODE", re.I),
      "clearing CLAUDECODE switches the git hooks off"),
 ]
+NO_VERIFY, COMMIT_N = BYPASS[0][1], BYPASS[1][1]
+HOOKS_PATH, HOOK_C, CLEAR = BYPASS[2][1], BYPASS[3][1], BYPASS[4][1]
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)^\s*\2\s*$", re.S | re.M)
+GIT_INNARDS = re.compile(r"(^|[\\/])\.git[\\/](hooks|config\b|info[\\/]attributes)", re.I)   # where git keeps its hooks and settings
+READ_ONLY = {"cat", "ls", "dir", "type", "head", "tail", "grep", "rg", "less", "more", "get-content", "gc", "get-childitem",
+             "gci", "test-path", "stat", "file", "wc", "diff", "git", "find"}
+INNARDS = "changing a repository's git hooks or config from a shell moves the gates away"
+SHELLS = {"bash", "sh", "zsh", "dash", "pwsh", "powershell", "cmd"}
+INTERPRETERS = {"python", "python3", "py", "node", "perl", "ruby"}
+CODE_FLAG = {"-c", "-command", "/c", "-e", "-encodedcommand"}
+WRAPPERS = {"env", "nice", "timeout", "sudo", "command", "exec", "time", "nohup", "&"}
+TAKES_VALUE = {"-m", "--message", "-F", "--file", "-C", "-c", "--reuse-message", "--reedit-message", "--author", "--date",
+               "-t", "--template", "--fixup", "--squash", "--cleanup", "--trailer"}
+
+
+def segments(command: str) -> list[list[str]] | None:
+    """The command's words as a shell reads them: heredoc bodies dropped, a quoted string one word, split into simple commands at
+    ; & | ( ) and line ends. None when it cannot be read (unbalanced quotes)."""
+    text = HEREDOC.sub("<<heredoc", command)
+    try:
+        lex = shlex.shlex(text.replace("\n", " ; "), posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        lex.escape = ""                                  # a backslash is a Windows path's separator here, not an escape
+        words = list(lex)
+    except ValueError:
+        return None
+    out, cur = [], []
+    for w in words:
+        if w and set(w) <= set(";&|()"):
+            if cur:
+                out.append(cur)
+            cur = []
+        else:
+            cur.append(w)
+    return out + [cur] if cur else out
+
+
+def _clears_claudecode(words: list[str]) -> bool:
+    head = words[0].lower()
+    upper = [w.upper() for w in words]
+    if head == "export" and any(w.startswith("CLAUDECODE=") for w in upper[1:]):
+        return True
+    if head == "unset" and "CLAUDECODE" in upper[1:]:
+        return True
+    if head == "env" and ("-UCLAUDECODE" in upper or "--UNSET=CLAUDECODE" in upper
+                          or any(a == "-U" and b == "CLAUDECODE" for a, b in zip(upper, upper[1:]))):
+        return True
+    if any(w.startswith("$ENV:CLAUDECODE") for w in upper) and ("=" in words or any("=" in w for w in upper if w.startswith("$ENV:CLAUDECODE"))):
+        return True
+    return head in ("remove-item", "ri", "rm", "del") and any(re.fullmatch(r"ENV:\\?CLAUDECODE", w) for w in upper[1:])
+
+
+def _git_bypass(g: list[str]) -> str | None:
+    """A git invocation's words after 'git': global options, the subcommand, its arguments (option values skipped)."""
+    j, sub = 0, ""
+    while j < len(g):
+        w = g[j]
+        if w == "-c" and j + 1 < len(g) and "hook" in g[j + 1].lower():
+            return HOOK_C
+        if w.startswith("-c") and len(w) > 2 and "hook" in w.lower():
+            return HOOK_C
+        if w in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+            j += 2
+            continue
+        if w.startswith("-"):
+            j += 1
+            continue
+        sub = w.lower()
+        break
+    args = g[j + 1:]
+    if "--no-verify" in args or (sub == "config" and any("--no-verify" in w for w in args)):     # (an alias that skips)
+        return NO_VERIFY
+    if sub == "config" and any(w.lower() == "core.hookspath" for w in args) \
+            and not any(w in ("--get", "--get-all", "--get-regexp", "--list", "-l") for w in args):
+        return HOOKS_PATH
+    if sub == "commit":
+        skip = False
+        for w in args:
+            if skip:
+                skip = False
+                continue
+            if w in TAKES_VALUE:
+                skip = True
+                continue
+            if re.fullmatch(r"-[a-zA-Z]+", w):
+                for ch in w[1:]:
+                    if ch == "n":
+                        return COMMIT_N
+                    if ch in "mFCct":              # the rest of the cluster, or the next word, is this option's value
+                        skip = ch == w[-1]
+                        break
+    return None
+
+
+def _strict(code: str) -> str | None:
+    """Code handed to an interpreter might run git any way it likes (a list of arguments, a string it builds): judged by what
+    it names, not by how a shell would read it. Refusing is the safe side."""
+    if "--no-verify" in code:
+        return NO_VERIFY
+    if re.search(r"hookspath", code, re.I):
+        return HOOKS_PATH
+    if "CLAUDECODE" in code and re.search(r"CLAUDECODE['\"]?\s*\]?\s*(=|\)|,)|(pop|del|unset|remove)\W[^\n]*CLAUDECODE", code, re.I):
+        return CLEAR
+    return next((why for pat, why in BYPASS if pat.search(code)), None)
+
+
+def bypass(command: str) -> str | None:
+    """Why this command switches a gate off, or None. Reads it as a shell does, so a flag named inside a message, a heredoc or
+    a search is not a bypass; a command handed to a nested shell is read the same way; code handed to an interpreter (an
+    argument or a heredoc) is judged strictly; a command that cannot be read is judged by the plain patterns."""
+    segs = segments(command)
+    if segs is None:
+        return next((why for pat, why in BYPASS if pat.search(command)), None)
+    bodies = [m.group(3) for m in HEREDOC.finditer(command)]
+    for words in segs:
+        i = 0
+        while i < len(words) and re.match(r"^[A-Za-z_]\w*=", words[i]):        # VAR=value before a command
+            if words[i].upper().startswith("CLAUDECODE="):
+                return CLEAR
+            if "HOOKSPATH" in words[i].upper():
+                return HOOK_C
+            i += 1
+        words = words[i:]
+        if not words:
+            continue
+        if _clears_claudecode(words):
+            return CLEAR
+        if any(GIT_INNARDS.search(w) for w in words) and re.sub(r"\.exe$", "", os.path.basename(words[0]).lower()) not in READ_ONLY:
+            return INNARDS
+        names =[re.sub(r"\.exe$", "", os.path.basename(w).lower()) for w in words[:4]]
+        for n, name in enumerate(names):
+            if name in SHELLS | INTERPRETERS:
+                rest = words[n + 1:]
+                at = next((x for x, a in enumerate(rest[:-1]) if a.lower() in CODE_FLAG), None)
+                # bash -c takes one word as its command; cmd /c and powershell -Command take every word after the flag
+                code = None if at is None else (" ".join(rest[at + 1:]) if name in ("cmd", "powershell", "pwsh") else rest[at + 1])
+                why = (bypass(code) if name in SHELLS else _strict(code)) if code is not None else None
+                if why is None and "<<" in rest:
+                    why = next(filter(None, ((bypass(b) if name in SHELLS else _strict(b)) for b in bodies)), None)
+                if why:
+                    return why
+                break
+        k = 0
+        while k < len(words) and k < 6 and (k == 0 and words[0].lower() in WRAPPERS or k > 0) \
+                and os.path.basename(words[k]).lower() not in ("git", "git.exe"):
+            k += 1
+        if k < len(words) and os.path.basename(words[k]).lower() in ("git", "git.exe"):
+            why = _git_bypass(words[k + 1:])
+            if why:
+                return why
+    return None
 
 
 # --------------------------------------------------------------------------- repositories and contracts
@@ -128,7 +280,7 @@ def own_project(root: Path) -> bool:
 
 def protected(path: str, root: Path | None, contract: dict | None) -> bool:
     norm = os.path.normcase(os.path.abspath(path))
-    if any(norm == os.path.normcase(os.path.abspath(g)) for g in GLOBAL_PROTECT):
+    if any(norm == os.path.normcase(os.path.abspath(g)) for g in GLOBAL_PROTECT) or GIT_INNARDS.search(norm):
         return True
     if root is None:
         return False
@@ -147,8 +299,10 @@ def modes(contract: dict | None, gate: str) -> list[tuple[str, str]]:
 # --------------------------------------------------------------------------- running a repository's checks
 
 
-def run_check(root: Path, command: str, payload: dict, timeout: int = CHECK_TIMEOUT) -> tuple[str, str, dict | None]:
-    """('ok' | 'deny' | 'fault', reason, the check's JSON answer if any)."""
+def run_check(root: Path, command: str, payload: dict, timeout: int | None = None) -> tuple[str, str, dict | None]:
+    """('ok' | 'deny' | 'fault', reason, the check's JSON answer if any). The timeout is CHECK_TIMEOUT as it stands when the
+    check runs (not when this module was loaded), unless a gate gives its own."""
+    timeout = timeout or CHECK_TIMEOUT
     args = shlex.split(command, posix=True)
     if args and args[0] in ("python", "python3", "py"):
         args[0] = sys.executable
@@ -361,21 +515,58 @@ def branch(root: Path) -> str:
                           timeout=20).stdout.strip()
 
 
+def git_calls(command: str) -> list[tuple[str, list[str]]] | None:
+    """(subcommand, its arguments) for every git invocation the command really makes, read as a shell reads it: a script or a
+    heredoc that only contains the words 'git commit' makes none. None when the command cannot be read so."""
+    segs = segments(command)
+    if segs is None:
+        return None
+    out = []
+    for words in segs:
+        while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
+            words = words[1:]
+        k = 0
+        while k < len(words) and k < 6 and (k == 0 and words[0].lower() in WRAPPERS or k > 0) \
+                and os.path.basename(words[k]).lower() not in ("git", "git.exe"):
+            k += 1
+        if not (k < len(words) and os.path.basename(words[k]).lower() in ("git", "git.exe")):
+            continue
+        g, j = words[k + 1:], 0
+        while j < len(g) and g[j].startswith("-"):
+            j += 2 if g[j] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
+        if j < len(g):
+            out.append((g[j].lower(), g[j + 1:]))
+    return out
+
+
 def is_commit(command: str) -> bool:
-    return re.search(r"\bgit\b[^|;&]*\bcommit\b", command) is not None
+    calls = git_calls(command)
+    if calls is None:                                    # unreadable: treated as a commit (the gate's safe side)
+        return re.search(r"\bgit\b[^|;&]*\bcommit\b", command) is not None
+    return any(sub == "commit" for sub, _ in calls)
+
+
+def pushes_or_merges(command: str) -> bool:
+    calls = git_calls(command)
+    if calls is None:
+        return re.search(r"\bgit\b[^|;&]*\b(push|merge)\b", command) is not None
+    return any(sub in ("push", "merge") for sub, _ in calls)
 
 
 def lands(command: str, root: Path, contract: dict) -> bool:
     targets = list(((contract.get("repo") or {}).get("land")) or [])
     if not targets:
         return False
-    if re.search(r"\bgit\b[^|;&]*\bmerge\b", command) and branch(root) in targets:
-        return True
-    push = re.search(r"\bgit\b[^|;&]*\bpush\b([^|;&]*)", command)
-    if push:
-        words = push.group(1).split()
-        named = [w.split(":")[-1] for w in words if not w.startswith("-")][1:]   # after the remote
-        return any(t in named for t in targets) or (not named and branch(root) in targets)
+    calls = git_calls(command)
+    if calls is None:                                    # unreadable: landing if it names a land branch or pushes from one
+        return pushes_or_merges(command) and (any(t in command for t in targets) or branch(root) in targets)
+    for sub, args in calls:
+        if sub == "merge" and branch(root) in targets:
+            return True
+        if sub == "push":
+            named = [w.split(":")[-1] for w in args if not w.startswith("-")][1:]      # after the remote
+            if any(t in named for t in targets) or (not named and branch(root) in targets):
+                return True
     return False
 
 
@@ -453,12 +644,12 @@ def pre(ev: dict) -> int:
             head = [f"{root.name} · edit"]
     elif tool in ("Bash", "PowerShell"):
         command = str(ti.get("command") or "")
-        for pat, why in BYPASS:
-            if pat.search(command):
-                log(session, gate="bypass", decision="deny", mode="bypass", key=key(why))
-                say(f"refused: {why}", "PreToolUse", "deny", f"{why}. The gates are not switched off from inside a session.")
-                return 0
-        if is_commit(command) or re.search(r"\bgit\b[^|;&]*\b(push|merge)\b", command):
+        why = bypass(command)
+        if why:
+            log(session, gate="bypass", decision="deny", mode="bypass", key=key(why))
+            say(f"refused: {why}", "PreToolUse", "deny", f"{why}. The gates are not switched off from inside a session.")
+            return 0
+        if is_commit(command) or pushes_or_merges(command):
             root = repo_root(git_where(command, ev.get("cwd") or os.getcwd()))
             contract = load_contract(root)
             if contract and contract.get("broken"):
