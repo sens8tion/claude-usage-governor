@@ -296,6 +296,94 @@ def protected(path: str, root: Path | None, contract: dict | None) -> bool:
     return any(fnmatch.fnmatch(rel, p) for p in pats)
 
 
+GIT_WRITES = {"checkout", "restore", "reset", "stash", "apply", "am", "merge", "pull", "rebase", "cherry-pick", "revert", "rm",
+              "mv", "clean", "switch"}
+QUIET = READ_ONLY - {"git"} | {"cd", "echo", "pwd", "true", "sed", "awk", "sort", "uniq", "cut", "tr", "jq", "select-string",
+                                "sls", "measure-object", "format-list", "fl", "select-object", "where-object", "write-output"}
+
+
+def guarded_files(command: str, cwd: str) -> list[Path]:
+    """The protected files a shell command could reach: the hook settings, and the contract and protected paths of the repository
+    it runs in and of every repository whose path it names."""
+    roots = {repo_root(git_where(command, cwd))}
+    for m in re.finditer(r"(?:[A-Za-z]:|/[a-zA-Z](?=/))?[\\/][^\s\"'<>|;&]+", command):
+        p = re.sub(r"^/([a-zA-Z])/", lambda g: g.group(1).upper() + ":/", m.group(0))
+        if os.path.isabs(p):
+            roots.add(repo_root(p))
+    out = [Path(g) for g in GLOBAL_PROTECT]
+    for root in filter(None, roots):
+        contract = load_contract(root) or {}
+        out.append(root / CONTRACT)
+        for pat in contract.get("protect", []) if not contract.get("broken") else []:
+            out += [f for f in root.glob(pat) if f.is_file()]
+    return list(dict.fromkeys(out))
+
+
+def _names(command: str, f: Path, cwd: str) -> bool:
+    text = command.replace("\\", "/").lower()
+    full = f.as_posix().lower()
+    msys = re.sub(r"^([a-z]):", lambda g: "/" + g.group(1), full)
+    if full in text or msys in text:
+        return True
+    if any(os.path.normcase(str(f)) == os.path.normcase(g) for g in GLOBAL_PROTECT) \
+            and f"{f.parent.name}/{f.name}".lower() in text:          # ~/.claude/settings.json, $HOME/.claude/settings.json ...
+        return True
+    here = repo_root(git_where(command, cwd))          # by its name alone only where the command runs in the file's repository
+    try:
+        same = here is not None and f.resolve().is_relative_to(here.resolve())
+    except OSError:
+        same = False
+    return same and re.search(r"(^|[\s\"'/=(])" + re.escape(f.name.lower()) + r"($|[\s\"')])", text) is not None
+
+
+def writes(command: str) -> bool:
+    """Whether a command might change a file: anything but a read, a listing or a search. A redirect, an interpreter, a copy or
+    a git command that rewrites the working tree is a write; a command that cannot be read is taken as one."""
+    segs = segments(command)
+    if segs is None:
+        return True
+    for words in segs:
+        if any(w in (">", ">>", ">|") for w in words):
+            return True
+        while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
+            words = words[1:]
+        if not words:
+            continue
+        name = re.sub(r"\.exe$", "", os.path.basename(words[0]).lower())
+        if name == "git":
+            sub = next((w for w in words[1:] if not w.startswith("-") and not re.match(r"^[A-Za-z]:|^/", w)), "")
+            if sub.lower() in GIT_WRITES:
+                return True
+            continue
+        if name == "sed" and any(w.startswith("-i") or w == "--in-place" for w in words[1:]):
+            return True
+        if name not in QUIET:
+            return True
+    return False
+
+
+def shell_protected(command: str, cwd: str) -> list[Path]:
+    """The protected files a shell command names and might change: these go to the owner's prompt, as an edit tool's would."""
+    if not writes(command):
+        return []
+    return [f for f in guarded_files(command, cwd) if _names(command, f, cwd)]
+
+
+def fingerprints(files: list[Path]) -> dict[str, str | None]:
+    out = {}
+    for f in files:
+        try:
+            out[str(f)] = hashlib.sha1(f.read_bytes()).hexdigest()
+        except OSError:
+            out[str(f)] = None
+    return out
+
+
+def watch_path(ev: dict) -> Path:
+    k = ev.get("tool_use_id") or hashlib.sha1((ev.get("session_id", "") + str((ev.get("tool_input") or {}).get("command"))).encode()).hexdigest()
+    return HOME / "watch" / f"{re.sub(r'[^A-Za-z0-9_-]', '', str(k))[:80]}.json"
+
+
 def modes(contract: dict | None, gate: str, paths: set[str] | None = None) -> list[tuple[str, str]]:
     """A mode's command for a gate. With `paths` (the files a session changed in the repository: the stop and prompt gates),
     only the modes whose `when` patterns cover one of them; a mode with no `when` takes any file but the contract itself."""
@@ -719,6 +807,22 @@ def pre(ev: dict) -> int:
             log(session, gate="bypass", decision="deny", mode="bypass", key=key(why))
             say(f"refused: {why}", "PreToolUse", "deny", f"{why}. The gates are not switched off from inside a session.")
             return 0
+        cwd = ev.get("cwd") or os.getcwd()
+        named = shell_protected(command, cwd)
+        try:                                            # the backstop: what the command reaches, fingerprinted before it runs
+            w = watch_path(ev)
+            w.parent.mkdir(parents=True, exist_ok=True)
+            w.write_text(json.dumps({"asked": [str(f) for f in named],
+                                     "before": fingerprints(guarded_files(command, cwd))}), encoding="utf-8")
+        except OSError:
+            pass
+        if named:
+            log(session, gate="edit", repo=str(repo_root(named[0]) or ""), decision="ask", mode="protect")
+            names = ", ".join(f.name for f in named)
+            say(f"{names} is protected: only the owner approves this change", "PreToolUse", "ask",
+                f"This shell command names and may change {', '.join(str(f) for f in named)}, a protected path (a contract, "
+                f"the hook settings, or a path a contract protects): the owner approves it.")
+            return 0
         if is_commit(command) or pushes_or_merges(command):
             root = repo_root(git_where(command, ev.get("cwd") or os.getcwd()))
             contract = load_contract(root)
@@ -771,6 +875,25 @@ def post(ev: dict) -> int:
                     return 2
     elif tool in ("Bash", "PowerShell"):
         command = str(ti.get("command") or "")
+        w = watch_path(ev)
+        try:
+            seen = json.loads(w.read_text(encoding="utf-8"))
+            w.unlink()
+        except (OSError, ValueError):
+            seen = None
+        if seen:
+            before = seen.get("before") or {}
+            now = fingerprints([Path(p) for p in before])
+            slipped = [p for p in before if now.get(p) != before[p] and p not in (seen.get("asked") or [])]
+            if slipped:
+                log(session, gate="protect-shell", repo=str(repo_root(slipped[0]) or ""), decision="deny", mode="protect",
+                    key=key(" ".join(sorted(slipped))))
+                sys.stderr.write(f"[adhere] a shell command changed {', '.join(slipped)}, a protected path, without the owner's "
+                                 f"prompt. Put it back (git checkout -- <file>, or undo the change) and make it through the "
+                                 f"edit tool, where the owner approves it.\n")
+                print(json.dumps({"systemMessage": f"[adhere] protected file changed from a shell: "
+                                                   f"{', '.join(Path(p).name for p in slipped)}"}))
+                return 2
         root = repo_root(git_where(command, ev.get("cwd") or os.getcwd()))
         contract = load_contract(root)
         tier = tier_of(contract, command) if contract and not contract.get("broken") else None

@@ -400,6 +400,67 @@ def test_every_edit_tool_on_every_protected_path_asks(tmp_path, capsys, tool, ex
     assert decided(capsys) == "ask", (tool, where)
 
 
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize("command", [
+    "echo x > {root}/guarded.txt",
+    "cd {root} && sed -i s/a/b/ guarded.txt",
+    "cd {root} && python - <<'EOF'\nopen('guarded.txt', 'w').write('x')\nEOF",
+    "python -c \"open(r'{root}/guarded.txt','w').write('x')\"",
+    "cp other.txt {root}/guarded.txt",
+    "Set-Content -Path {root}\\guarded.txt -Value x",
+    "git -C {root} checkout -- guarded.txt",
+    "tee {root}/.claude/contract.toml < x",
+    "tee {settings} < x",
+])
+def test_a_shell_command_that_writes_a_protected_path_asks(tmp_path, capsys, tool, command):
+    root = repo(tmp_path, contract='protect = ["guarded.txt"]\n' + TIERS)
+    (root / "guarded.txt").write_text("g\n")
+    (tmp_path / "settings.json").write_text("{}")
+    cmd = command.format(root=root.as_posix(), settings=(tmp_path / "settings.json").as_posix())
+    adhere.pre(shell(cmd, tmp_path, tool=tool))
+    assert decided(capsys) == "ask", cmd
+
+
+@pytest.mark.parametrize("command", [
+    "cat {root}/guarded.txt",
+    "grep -n x {root}/guarded.txt",
+    "cd {root} && sed -n 1,5p guarded.txt",
+    "git -C {root} diff guarded.txt",
+    "git -C {root} add guarded.txt",
+    "echo x > {root}/notes.md",
+    "python -m pytest -q",
+])
+def test_reading_a_protected_path_or_writing_elsewhere_does_not_ask(tmp_path, capsys, command):
+    root = repo(tmp_path, contract='protect = ["guarded.txt"]\n' + TIERS)
+    (root / "guarded.txt").write_text("g\n")
+    adhere.pre(shell(command.format(root=root.as_posix()), root))
+    assert decided(capsys) is None, command
+
+
+def test_a_protected_file_a_shell_changed_unasked_is_sent_back(tmp_path, capsys):
+    root = repo(tmp_path, contract='protect = ["guarded.txt"]\n' + TIERS)
+    (root / "guarded.txt").write_text("g\n")
+    ev = dict(shell("python patch.py", root), tool_use_id="t1")           # names nothing protected: no ask before it runs
+    adhere.pre(ev)
+    assert decided(capsys) is None
+    (root / "guarded.txt").write_text("changed by the script\n")
+    assert adhere.post(ev) == 2
+    ev2 = dict(shell("python patch.py", root), tool_use_id="t2")          # a change elsewhere is not sent back
+    adhere.pre(ev2)
+    (root / "notes.md").write_text("n2\n")
+    assert adhere.post(ev2) == 0
+
+
+def test_a_change_the_owner_was_asked_about_is_not_sent_back(tmp_path, capsys):
+    root = repo(tmp_path, contract='protect = ["guarded.txt"]\n' + TIERS)
+    (root / "guarded.txt").write_text("g\n")
+    ev = dict(shell(f"echo x > {root.as_posix()}/guarded.txt", root), tool_use_id="t3")
+    adhere.pre(ev)
+    assert decided(capsys) == "ask"
+    (root / "guarded.txt").write_text("x\n")                              # the owner said yes, and it ran
+    assert adhere.post(ev) == 0
+
+
 def test_a_shell_edit_of_a_protected_path_is_caught_at_commit_by_its_own_check(tmp_path):
     """The edit gate sees only edit tools. A protected file changed from a shell is not asked about: what stops it landing is
     the repository's own commit checks and evidence. This test pins that limit so it is known, not assumed."""

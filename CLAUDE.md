@@ -88,6 +88,10 @@ and the hard stops are all set out there. This repository's own contract is `.cl
 - Wire it with four hook entries in `~/.claude/settings.json` (PreToolUse on `Write|Edit|NotebookEdit|MultiEdit|Bash|PowerShell|Agent|Task|Workflow`
   -> `python adhere.py pre`; PostToolUse on the edit and shell tools -> `post`; Stop -> `stop`; UserPromptSubmit -> `prompt`).
   It replaces the `--hook` entry: plan headroom is read at fan-out calls only. Same rule as the hook: confirm with the user first.
+- Protected paths are asked about whichever tool reaches them: a shell command that names a protected file (by its path, or
+  by its name where the command runs in that repository) and may write it (a redirect, an interpreter, a copy, `sed -i`, a git
+  command that rewrites the tree) goes to the owner's prompt. Behind that, the protected files a shell command could reach are
+  fingerprinted before it runs; one changed without the prompt is sent back to the session after it (exit 2) and logged.
 - A mode's `when` (file patterns) scopes its stop and prompt: they run only for a session that changed one of those files in
   the repository; with no `when`, any file but the contract counts. Running tests, landing or editing a contract alone does not.
 - **Traceability (light)**: a contract may declare threads, each a prefix and the repository's own files its statements live in,
