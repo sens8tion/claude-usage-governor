@@ -338,6 +338,7 @@ def test_a_refusing_post_check_sends_the_write_back(tmp_path):
 def test_a_blocking_stop_check_holds_the_turn_once(tmp_path, capsys):
     root = repo(tmp_path, contract='[[mode]]\nname = "m"\nedit_pre = "python standin.py ok"\nstop = "python standin.py block"\n')
     adhere.pre(edit(root / "a.py"))
+    adhere.post(edit(root / "a.py"))                 # a finished edit is what makes the session one of the repository's
     capsys.readouterr()
     adhere.stop({"session_id": "s"})
     assert answer(capsys).get("decision") == "block"

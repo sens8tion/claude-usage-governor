@@ -242,7 +242,7 @@ def repo_root(path: str | Path) -> Path | None:
 
 
 KEYS = {"": {"repo", "mode", "tiers", "protect"}, "repo": {"name", "land"},
-        "mode": {"name", "edit_pre", "edit_post", "commit", "land", "stop", "prompt"},
+        "mode": {"name", "edit_pre", "edit_post", "commit", "land", "stop", "prompt", "when"},
         "tier": {"run", "match", "pass", "fail", "due", "when", "needs"}}
 
 
@@ -292,8 +292,38 @@ def protected(path: str, root: Path | None, contract: dict | None) -> bool:
     return any(fnmatch.fnmatch(rel, p) for p in pats)
 
 
-def modes(contract: dict | None, gate: str) -> list[tuple[str, str]]:
-    return [(m.get("name", "?"), m[gate]) for m in (contract or {}).get("mode", []) if m.get(gate)]
+def modes(contract: dict | None, gate: str, paths: set[str] | None = None) -> list[tuple[str, str]]:
+    """A mode's command for a gate. With `paths` (the files a session changed in the repository: the stop and prompt gates),
+    only the modes whose `when` patterns cover one of them; a mode with no `when` takes any file but the contract itself."""
+    out = []
+    for m in (contract or {}).get("mode", []):
+        if not m.get(gate):
+            continue
+        if paths is not None:
+            files = [p for p in paths if p != CONTRACT.as_posix()]
+            when = m.get("when")
+            if not files or (when and not any(fnmatch.fnmatch(f, w) for f in files for w in when)):
+                continue
+        out.append((m.get("name", "?"), m[gate]))
+    return out
+
+
+def rel_path(path: str, root: Path) -> str | None:
+    try:
+        return Path(path).resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def staged(root: Path, command: str) -> list[str]:
+    """The files a commit takes: what is staged, and with -a / --all what is changed in tracked files."""
+    def names(*extra: str) -> list[str]:
+        r = subprocess.run(["git", "-C", str(root), "diff", "--name-only", *extra], capture_output=True, text=True, timeout=60)
+        return [n for n in r.stdout.splitlines() if n] if r.returncode == 0 else []
+    out = names("--cached")
+    if re.search(r"(^|\s)(-[a-zA-Z]*a[a-zA-Z]*|--all)(\s|$)", command):
+        out += names()
+    return sorted(set(out))
 
 
 # --------------------------------------------------------------------------- running a repository's checks
@@ -703,7 +733,8 @@ def pre(ev: dict) -> int:
                         say(f"{root.name} · {gate} refused: " + "; ".join(refused)[:300], "PreToolUse", "deny",
                             f"{root.name} {gate} gate:\n- " + "\n- ".join(refused))
                         return 0
-                    log(session, gate=gate, repo=str(root), decision="allow")
+                    log(session, gate=gate, repo=str(root), decision="allow",
+                        **({"paths": staged(root, command)} if gate == "commit" else {}))
                     head.append(f"{root.name} · {gate}")
                     notes += passed
     line, refuse = usage(tool)
@@ -724,6 +755,9 @@ def post(ev: dict) -> int:
         path = str(ti.get("file_path") or ti.get("notebook_path") or "")
         root = repo_root(path) if path else None
         contract = load_contract(root)
+        rel = rel_path(path, root) if contract and path else None
+        if rel:
+            log(session, gate="touch", repo=str(root), paths=[rel])      # what the session changed: scopes its stop and prompt
         if contract and not contract.get("broken") and not own_project(root):
             for name, cmd in modes(contract, "edit_post"):
                 verdict, reason, _ = run_check(root, cmd, ev)
@@ -748,23 +782,25 @@ def post(ev: dict) -> int:
     return 0
 
 
-def touched(session: str) -> list[Path]:
-    seen = []
+def touched(session: str) -> dict[Path, set[str]]:
+    """The repositories the session changed files in, with those files (from its edits and its commits). Running tests, landing
+    or editing only a repository's contract does not make a session one of that repository's: its modes' `when` decide."""
+    seen: dict[str, set[str]] = {}
     for e in session_entries(session):
-        if e.get("repo") and e.get("contract") is not False and e.get("gate") in ("edit", "commit", "land", "evidence"):
-            seen.append(e["repo"])
-    return [Path(r) for r in dict.fromkeys(seen)]
+        if e.get("repo") and e.get("gate") in ("touch", "commit") and e.get("paths"):
+            seen.setdefault(e["repo"], set()).update(e["paths"])
+    return {Path(r): p for r, p in seen.items()}
 
 
 def stop(ev: dict) -> int:
     session = ev.get("session_id", "")
     blocks = []
     if not ev.get("stop_hook_active"):
-        for root in touched(session):
+        for root, paths in touched(session).items():
             contract = load_contract(root)
             if not contract or contract.get("broken") or own_project(root):
                 continue
-            for name, cmd in modes(contract, "stop"):
+            for name, cmd in modes(contract, "stop", paths):
                 verdict, reason, _ = run_check(root, cmd, ev)
                 if verdict == "deny":
                     blocks.append(f"{root.name} · {name}: {reason}")
@@ -781,11 +817,11 @@ def stop(ev: dict) -> int:
 
 def prompt(ev: dict) -> int:
     context = []
-    for root in touched(ev.get("session_id", "")):
+    for root, paths in touched(ev.get("session_id", "")).items():
         contract = load_contract(root)
         if not contract or contract.get("broken") or own_project(root):
             continue
-        for _, cmd in modes(contract, "prompt"):
+        for _, cmd in modes(contract, "prompt", paths):
             verdict, _, answer = run_check(root, cmd, ev)
             add = ((answer or {}).get("hookSpecificOutput") or {}).get("additionalContext")
             if verdict == "ok" and add:

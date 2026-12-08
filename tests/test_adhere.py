@@ -265,6 +265,7 @@ def test_kernel_fault_at_commit_fails_closed(tmp_path, capsys, monkeypatch):
 def test_stop_runs_touched_repos_checks(tmp_path, capsys):
     root = make_repo(tmp_path, contract='[[mode]]\nname = "cascade"\nedit_pre = "python chk.py ok"\nstop = "python chk.py block"\nprompt = "python chk.py context"\n')
     adhere.pre(edit(root / "a.py", session="x"))
+    adhere.post(edit(root / "a.py", session="x"))
     capsys.readouterr()
     adhere.prompt({"session_id": "x"})
     assert "record the ledger" in out(capsys)["hookSpecificOutput"]["additionalContext"]
@@ -273,6 +274,53 @@ def test_stop_runs_touched_repos_checks(tmp_path, capsys):
     assert o["decision"] == "block" and "ledger" in o["reason"]
     adhere.stop({"session_id": "x", "stop_hook_active": True})
     assert "decision" not in out(capsys)
+
+
+SCOPED = ('[[mode]]\nname = "cascade"\nstop = "python chk.py block"\nprompt = "python chk.py context"\nwhen = ["music/*"]\n'
+          '[[mode]]\nname = "content"\nstop = "python chk.py block"\n')
+
+
+def stop_names(capsys, session):
+    adhere.stop({"session_id": session})
+    return out(capsys).get("reason", "")
+
+
+def test_editing_only_the_contract_summons_no_mode(tmp_path, capsys):
+    root = make_repo(tmp_path, contract=SCOPED)
+    adhere.post(edit(root / ".claude" / "contract.toml", session="c"))
+    capsys.readouterr()
+    assert stop_names(capsys, "c") == ""
+    adhere.prompt({"session_id": "c"})
+    assert out(capsys) == {}
+
+
+def test_a_mode_with_when_needs_a_covered_file(tmp_path, capsys):
+    root = make_repo(tmp_path, contract=SCOPED)
+    adhere.post(edit(root / "a.py", session="w"))
+    capsys.readouterr()
+    reason = stop_names(capsys, "w")
+    assert "content" in reason and "cascade" not in reason      # no `when`: any file; `when`: only its own
+    (root / "music").mkdir()
+    adhere.post(edit(root / "music" / "x.music", session="w"))
+    capsys.readouterr()
+    assert "cascade" in stop_names(capsys, "w")
+
+
+def test_tests_and_landing_alone_touch_nothing(tmp_path, capsys):
+    root = make_repo(tmp_path, contract=SCOPED + LIGHT)
+    adhere.post(bash("python run_tests.py", root, session="t", response={"stdout": "ALL OK"}))
+    capsys.readouterr()
+    assert stop_names(capsys, "t") == ""
+
+
+def test_a_commit_counts_the_files_it_takes(tmp_path, capsys):
+    root = make_repo(tmp_path, contract=SCOPED)
+    (root / "music").mkdir()
+    (root / "music" / "y.music").write_text("y\n")                # changed from a shell, not through an edit tool
+    git(root, "add", "music/y.music")
+    adhere.pre(bash("git commit -m y", root, session="k"))
+    capsys.readouterr()
+    assert "cascade" in stop_names(capsys, "k")
 
 
 def test_refine_asks_for_a_contract_once(tmp_path, capsys):
