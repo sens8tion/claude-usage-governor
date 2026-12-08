@@ -592,14 +592,50 @@ def gate_commit(root: Path, contract: dict, payload: dict, delegate: bool) -> tu
     return passed, refused
 
 
-def gate_land(root: Path, contract: dict, payload: dict) -> tuple[list[str], list[str]]:
+def _diff_names(root: Path, a: str, b: str) -> list[str] | None:
+    r = subprocess.run(["git", "-C", str(root), "diff", "--name-only", a, b], capture_output=True, text=True, timeout=60)
+    return r.stdout.split() if r.returncode == 0 else None
+
+
+def landing_files(root: Path, command: str) -> list[str] | None:
+    """The files a push or merge would change on its land branch: for a push, the remote branch's tip (as last fetched) to the
+    pushed ref; for a merge, what the merged branch brings since the common base. None when that cannot be told (a branch the
+    remote does not have yet, a command that cannot be read): then every tier stays due."""
+    calls = git_calls(command)
+    if not calls:
+        return None
+    files: set[str] = set()
+    for sub, args in calls:
+        pos = [w for w in args if not w.startswith("-")]
+        if sub == "push":
+            remote = pos[0] if pos else "origin"
+            for spec in pos[1:] or [branch(root)]:
+                src, _, dst = spec.lstrip("+").partition(":")
+                names = _diff_names(root, f"{remote}/{dst or src}", src or "HEAD")
+                if names is None:
+                    return None
+                files.update(names)
+        elif sub == "merge":
+            for b in pos:
+                r = subprocess.run(["git", "-C", str(root), "diff", "--name-only", f"HEAD...{b}"], capture_output=True, text=True, timeout=60)
+                if r.returncode != 0:
+                    return None
+                files.update(r.stdout.split())
+    return sorted(files)
+
+
+def gate_land(root: Path, contract: dict, payload: dict, files: list[str] | None = None) -> tuple[list[str], list[str]]:
+    """A landing: the land checks, then each tier due at landing, unless what lands touches nothing the tier covers (the
+    owner, 8 Dec 2026: "Docs needn't wait"). `files` None: what lands is unknown, so every tier is due."""
     passed, refused = [], []
     for name, cmd in modes(contract, "land"):
         verdict, reason, _ = run_check(root, cmd, payload, timeout=600)
         (passed if verdict == "ok" else refused).append(name if verdict == "ok" else f"{name}: {reason or verdict}")
     for tier in due(contract, "land"):
         t = contract["tiers"][tier]
-        if has_pass(root, tier, tree_hash(root, t.get("when"))):
+        if files is not None and not covers(contract, tier, files):
+            passed.append(f"{tier} not due ({len(files)} files land, none it covers)")
+        elif has_pass(root, tier, tree_hash(root, t.get("when"))):
             passed.append(f"{tier} ok")
         else:
             refused.append(f"no passing {tier} run for this tree: run `{t.get('run', t.get('match'))}`"
@@ -659,7 +695,7 @@ def pre(ev: dict) -> int:
             if contract:
                 checks = [("commit", gate_commit(root, contract, ev, not own_project(root)))] if is_commit(command) else []
                 if lands(command, root, contract):
-                    checks.append(("land", gate_land(root, contract, ev)))
+                    checks.append(("land", gate_land(root, contract, ev, landing_files(root, command))))
                 for gate, (passed, refused) in checks:
                     if refused:
                         for r in refused:
@@ -779,9 +815,17 @@ def git_hook(name: str) -> int:
         refused = gate_commit(root, contract, payload, True)[1]
     elif name == "pre-push":
         targets = set(((contract.get("repo") or {}).get("land")) or [])
-        pushed = {line.split()[2].rsplit("/", 1)[-1] for line in sys.stdin.read().splitlines() if len(line.split()) >= 4}
-        if pushed & targets:
-            refused = gate_land(root, contract, payload)[1]
+        lines = [line.split() for line in sys.stdin.read().splitlines() if len(line.split()) >= 4]
+        landing = [w for w in lines if w[2].rsplit("/", 1)[-1] in targets]
+        if landing:
+            files: set[str] | None = set()       # what each landing ref changes: the remote's tip to the pushed commit
+            for _, local_sha, _, remote_sha in landing:
+                names = None if set(remote_sha) == {"0"} or set(local_sha) == {"0"} else _diff_names(root, remote_sha, local_sha)
+                if names is None:
+                    files = None
+                    break
+                files.update(names)
+            refused = gate_land(root, contract, payload, sorted(files) if files is not None else None)[1]
     if refused:
         sys.stderr.write(f"[adhere] {root.name} · {name} refused:\n- " + "\n- ".join(refused) + "\n")
         return 1

@@ -459,6 +459,56 @@ def test_a_real_push_to_a_land_branch_meets_the_pre_push_hook(tmp_path):
     assert git(root, "push", "-q", "origin", "feature", claude=True, check=False).returncode == 0
 
 
+def _with_remote(tmp_path, hooks=False):
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    root = repo(tmp_path, hooks=hooks)
+    git(root, "remote", "add", "origin", str(remote))
+    git(root, "push", "-q", "origin", "main")                           # (the owner's push: the remote's starting tip)
+    return root
+
+
+@pytest.mark.parametrize("change,held", [("notes.md", False), ("a.py", True), ("both", True)])
+def test_heavy_is_due_at_landing_only_for_what_it_covers(tmp_path, capsys, change, held):
+    """The owner, 8 Dec 2026: "Docs needn't wait". A push of documents alone lands without the heavy run."""
+    root = _with_remote(tmp_path)
+    for f in (["notes.md", "a.py"] if change == "both" else [change]):
+        (root / f).write_text("changed\n")
+    git(root, "commit", "-qam", "change")
+    adhere.pre(shell("git push origin main", root))
+    assert (decided(capsys) == "deny") is held, change
+
+
+def test_a_branch_the_remote_lacks_keeps_heavy_due(tmp_path, capsys):
+    root = _with_remote(tmp_path)
+    assert adhere.landing_files(root, "git push origin main:brandnew") is None
+
+
+def test_merging_documents_onto_a_land_branch_needs_no_heavy(tmp_path, capsys):
+    root = repo(tmp_path)
+    git(root, "checkout", "-qb", "docs")
+    (root / "notes.md").write_text("more\n")
+    git(root, "commit", "-qam", "docs")
+    git(root, "checkout", "-q", "main")
+    adhere.pre(shell("git merge docs", root))
+    assert decided(capsys) is None
+    git(root, "checkout", "-qb", "code")
+    (root / "a.py").write_text("x = 5\n")
+    git(root, "commit", "-qam", "code")
+    git(root, "checkout", "-q", "main")
+    adhere.pre(shell("git merge code", root))
+    assert decided(capsys) == "deny"
+
+
+@pytest.mark.parametrize("change,held", [("notes.md", False), ("a.py", True)])
+def test_the_pre_push_hook_scopes_heavy_the_same_way(tmp_path, change, held):
+    root = _with_remote(tmp_path, hooks=True)
+    (root / change).write_text("changed\n")
+    git(root, "commit", "-qam", "change")                              # (the owner's commit)
+    r = git(root, "push", "-q", "origin", "main", claude=True, check=False)
+    assert (r.returncode != 0) is held, (change, r.stderr)
+
+
 # =========================================================================== 7. the kernel's own faults
 
 
