@@ -88,7 +88,17 @@ and the hard stops are all set out there. This repository's own contract is `.cl
 - Wire it with four hook entries in `~/.claude/settings.json` (PreToolUse on `Write|Edit|NotebookEdit|MultiEdit|Bash|PowerShell|Agent|Task|Workflow`
   -> `python adhere.py pre`; PostToolUse on the edit and shell tools -> `post`; Stop -> `stop`; UserPromptSubmit -> `prompt`).
   It replaces the `--hook` entry: plan headroom is read at fan-out calls only. Same rule as the hook: confirm with the user first.
-- `python adhere.py install <repo>` writes the git-hook backstop (pre-commit, pre-push) into a repository's shared hooks
+- A mode's `when` (file patterns) scopes its stop and prompt: they run only for a session that changed one of those files in
+  the repository; with no `when`, any file but the contract counts. Running tests, landing or editing a contract alone does not.
+- **Traceability (light)**: a contract may declare threads, each a prefix and the repository's own files its statements live in,
+  and the threads it must cite:
+  `[[thread]] prefix = "FR"  files = ["docs/requirements.md"]` / `[[thread]] prefix = "TD"  files = ["docs/design/*.md"]  cites = ["FR"]`.
+  A statement is any line in those files that begins with one of its IDs (`- FR-006 ...`, `### TD-002 ...`): no new document,
+  no register. A commit names what it serves with a `Trace: FR-006, TD-002` trailer. `python adhere.py trace [repo] [--json]`
+  derives the matrix (where each ID is, what it cites, what cites it, the commits that trace to it) and names the problems:
+  an ID defined twice, a citation or trailer naming an undefined ID, a statement that cites nothing in the thread it must.
+  The commit-msg hook refuses a `Trace:` naming an undefined ID. Tests: `tests/test_adhere_trace.py`.
+- `python adhere.py install <repo>` writes the git-hook backstop (pre-commit, commit-msg, pre-push) into a repository's shared hooks
   folder; it enforces only when CLAUDECODE is 1, never overwrites a hook it did not write, and refuses when core.hooksPath is set.
 - Unlike `--hook`, commit and land **fail closed**: a broken check, contract or kernel blocks a commit or a landing (an
   edit, a stop and a prompt still fail open). Evidence hashing writes nothing to the repository (no index, no object).

@@ -241,7 +241,8 @@ def repo_root(path: str | Path) -> Path | None:
     return None
 
 
-KEYS = {"": {"repo", "mode", "tiers", "protect"}, "repo": {"name", "land"},
+KEYS = {"": {"repo", "mode", "tiers", "protect", "thread"}, "repo": {"name", "land"},
+        "thread": {"prefix", "name", "files", "cites"},
         "mode": {"name", "edit_pre", "edit_post", "commit", "land", "stop", "prompt", "when"},
         "tier": {"run", "match", "pass", "fail", "due", "when", "needs"}}
 
@@ -252,6 +253,9 @@ def problems(c: dict) -> list[str]:
     out += [f"repo.{k}" for k in (c.get("repo") or {}) if k not in KEYS["repo"]]
     out += [f"mode.{k}" for m in c.get("mode", []) for k in m if k not in KEYS["mode"]]
     out += [f"tiers.{n}.{k}" for n, t in (c.get("tiers") or {}).items() for k in t if k not in KEYS["tier"]]
+    out += [f"thread.{k}" for t in c.get("thread", []) for k in t if k not in KEYS["thread"]]
+    out += [f"thread {t.get('prefix')!r} (a prefix is capitals and digits)" for t in c.get("thread", [])
+            if not re.fullmatch(r"[A-Z][A-Z0-9]*", str(t.get("prefix", "")))]
     return out
 
 
@@ -834,7 +838,7 @@ def prompt(ev: dict) -> int:
 # --------------------------------------------------------------------------- the git hooks (the backstop)
 
 
-def git_hook(name: str) -> int:
+def git_hook(name: str, args: list[str] | None = None) -> int:
     """Called by the repository's own pre-commit / pre-push hook. Enforces only inside Claude Code's shells."""
     if os.environ.get("CLAUDECODE") != "1":
         return 0
@@ -849,6 +853,14 @@ def git_hook(name: str) -> int:
     refused: list[str] = []
     if name == "pre-commit":
         refused = gate_commit(root, contract, payload, True)[1]
+    elif name == "commit-msg":
+        if contract.get("thread") and args:
+            try:
+                message = Path(args[0]).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                message = ""
+            refused = [f"Trace: {i} is defined by no thread (adhere.py trace lists them)"
+                       for i in unknown_traces(root, contract, message)]
     elif name == "pre-push":
         targets = set(((contract.get("repo") or {}).get("land")) or [])
         lines = [line.split() for line in sys.stdin.read().splitlines() if len(line.split()) >= 4]
@@ -868,6 +880,107 @@ def git_hook(name: str) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- traceability (light): threads of labelled statements
+
+
+ID = r"\b([A-Z][A-Z0-9]*)-(\d+)\b"
+LEAD = re.compile(r"^\s*(?:#+\s*|[-*+]\s+|\d+[.)]\s+|>\s*)*[*_`\[]*([A-Z][A-Z0-9]*-\d+)\b")
+
+
+def trace(root: Path, contract: dict) -> dict[str, Any]:
+    """The matrix, derived and never stored: each thread's statements (a line in one of its files that begins with one of its IDs,
+    after any heading, list or emphasis marks), what each cites (other threads' IDs on its line), and the commits that name it in
+    a `Trace:` trailer. Problems: an ID defined twice, a citation or trailer naming an ID no thread defines, and a statement in
+    a thread that cites another that names none of that thread's IDs."""
+    threads = {t["prefix"]: t for t in contract.get("thread", []) if t.get("prefix")}
+    stmts: dict[str, dict] = {}
+    found: list[str] = []
+    for prefix, t in threads.items():
+        for pat in t.get("files", []):
+            for f in sorted(root.glob(pat)):
+                rel = f.relative_to(root).as_posix()
+                try:
+                    lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                for n, line in enumerate(lines, 1):
+                    m = LEAD.match(line)
+                    if not m or m.group(1).split("-")[0] != prefix:
+                        continue
+                    sid = m.group(1)
+                    if sid in stmts:
+                        found.append(f"{sid} defined twice: {stmts[sid]['at']} and {rel}:{n}")
+                        continue
+                    cites = sorted({f"{a}-{b}" for a, b in re.findall(ID, line[m.end():]) if a in threads and a != prefix})
+                    stmts[sid] = {"id": sid, "thread": prefix, "at": f"{rel}:{n}", "text": line.strip()[:200], "cites": cites,
+                                  "cited_by": [], "commits": []}
+    for s in stmts.values():
+        for c in s["cites"]:
+            if c in stmts:
+                stmts[c]["cited_by"].append(s["id"])
+            else:
+                found.append(f"{s['id']} ({s['at']}) cites {c}, which no thread defines")
+        want = threads[s["thread"]].get("cites") or []
+        if want and not any(c.split("-")[0] in want for c in s["cites"]):
+            found.append(f"{s['id']} ({s['at']}) cites nothing in " + ", ".join(want))
+    history = subprocess.run(["git", "-C", str(root), "log", "--format=%h%x1f%s%x1f%B%x1e"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace").stdout
+    for rec in history.split("\x1e"):
+        parts = rec.strip("\n").split("\x1f")
+        if len(parts) < 3:
+            continue
+        sha, subject, body = parts
+        for sid in trailer_ids(body):
+            if sid in stmts:
+                stmts[sid]["commits"].append(f"{sha} {subject[:70]}")
+            elif sid.split("-")[0] in threads:
+                found.append(f"commit {sha} traces to {sid}, which no thread defines")
+    return {"threads": {p: t.get("name", p) for p, t in threads.items()}, "statements": stmts, "problems": found}
+
+
+def trailer_ids(message: str) -> list[str]:
+    """The IDs a commit message's `Trace:` lines name (`Trace: FR-006, NFR-002`)."""
+    out = []
+    for line in message.splitlines():
+        m = re.match(r"^\s*Trace:\s*(.+)$", line, re.I)
+        if m:
+            out += [f"{a}-{b}" for a, b in re.findall(ID, m.group(1))]
+    return out
+
+
+def unknown_traces(root: Path, contract: dict, message: str) -> list[str]:
+    """IDs in the message's Trace: lines that no thread defines (an unknown prefix counts as unknown too)."""
+    ids = trailer_ids(message)
+    if not ids:
+        return []
+    known = trace(root, contract)["statements"]
+    return [i for i in ids if i not in known]
+
+
+def trace_report(root: Path, as_json: bool = False) -> int:
+    contract = load_contract(root)
+    if not contract or contract.get("broken") or not contract.get("thread"):
+        print((contract or {}).get("broken") or "no threads in this repository's contract")
+        return 1
+    m = trace(root, contract)
+    if as_json:
+        print(json.dumps(m, indent=1))
+        return 1 if m["problems"] else 0
+    for prefix, name in m["threads"].items():
+        rows = [s for s in m["statements"].values() if s["thread"] == prefix]
+        print(f"== {prefix}: {name} ({len(rows)})")
+        for s in sorted(rows, key=lambda r: int(r["id"].split("-")[1])):
+            print(f"  {s['id']}  {s['at']}")
+            if s["cites"]:
+                print(f"      cites     {', '.join(s['cites'])}")
+            if s["cited_by"]:
+                print(f"      cited by  {', '.join(sorted(s['cited_by']))}")
+            for c in s["commits"]:
+                print(f"      commit    {c}")
+    print(f"\n{len(m['problems'])} problems" + "".join(f"\n- {p}" for p in m["problems"]))
+    return 1 if m["problems"] else 0
+
+
 HOOK_MARK = "# adhere-kernel"
 
 
@@ -883,7 +996,7 @@ def install(target: str) -> int:
     hooks = evidence_path(root).parent.parent / "hooks"
     hooks.mkdir(parents=True, exist_ok=True)
     py, me = Path(sys.executable).as_posix(), Path(__file__).resolve().as_posix()
-    for name in ("pre-commit", "pre-push"):
+    for name in ("pre-commit", "commit-msg", "pre-push"):
         f = hooks / name
         if f.exists() and HOOK_MARK not in f.read_text(encoding="utf-8", errors="replace"):
             print(f"{f} exists and is not the kernel's: left alone")
@@ -900,7 +1013,11 @@ def main(argv: list[str] | None = None) -> int:
         print(__doc__)
         return 0
     if argv[0] == "git":
-        return git_hook(argv[1])
+        return git_hook(argv[1], argv[2:])
+    if argv[0] == "trace":                      # adhere trace [repo] [--json]: the matrix, from the files and the git log
+        rest = [a for a in argv[1:] if a != "--json"]
+        root = repo_root(rest[0] if rest else os.getcwd())
+        return trace_report(root, "--json" in argv) if root else 1
     if argv[0] == "install":
         return install(argv[1] if len(argv) > 1 else os.getcwd())
     if argv[0] == "record":                     # adhere record <tier> pass|fail: by hand, from a script that ran a tier
