@@ -51,6 +51,12 @@ try:
 except ImportError:  # pragma: no cover - Python 3.10
     tomllib = None
 
+try:                                             # leak checks and the venv rule: run as a script by the hook, or as the package
+    from . import hostenv, leaks
+except ImportError:
+    import hostenv
+    import leaks
+
 HOME = Path(os.environ.get("CLAUDE_ADHERE_HOME", Path.home() / ".claude" / "adhere"))
 LOG = HOME / "log.jsonl"
 CONTRACT = Path(".claude") / "contract.toml"
@@ -241,7 +247,7 @@ def repo_root(path: str | Path) -> Path | None:
     return None
 
 
-KEYS = {"": {"repo", "mode", "tiers", "protect", "thread"}, "repo": {"name", "land"},
+KEYS = {"": {"repo", "mode", "tiers", "protect", "thread", "dumps"}, "repo": {"name", "land"},
         "thread": {"prefix", "name", "files", "cites"},
         "mode": {"name", "edit_pre", "edit_post", "commit", "land", "stop", "prompt", "when"},
         "tier": {"run", "match", "pass", "fail", "due", "when", "needs"}}
@@ -784,6 +790,14 @@ def pre(ev: dict) -> int:
             say(f"{Path(path).name} is protected: only the owner approves this change", "PreToolUse", "ask",
                 f"{path} is a protected path (a contract, the hook settings, or a path a contract protects): the owner approves it.")
             return 0
+        text = "\n".join(str(x) for x in [ti.get("content"), ti.get("new_string"), ti.get("new_source")]
+                         + [e.get("new_string") for e in ti.get("edits") or [] if isinstance(e, dict)] if x)
+        leak = leaks.guard(text) if text else None
+        if leak:
+            log(session, gate="leak", repo=str(root or ""), decision="ask", mode="leak", key=key(leak))
+            say(f"{Path(path).name}: the code written {leak}: the owner approves it", "PreToolUse", "ask",
+                f"This edit writes code where {leak}. Leaks to disk are the owner's call (client-sensitive machine).")
+            return 0
         if root is not None and contract is None:
             log(session, gate="edit", repo=str(root), contract=False)
         if contract and contract.get("broken"):
@@ -806,6 +820,21 @@ def pre(ev: dict) -> int:
         if why:
             log(session, gate="bypass", decision="deny", mode="bypass", key=key(why))
             say(f"refused: {why}", "PreToolUse", "deny", f"{why}. The gates are not switched off from inside a session.")
+            return 0
+        leak = leaks.guard(command)
+        if leak:
+            log(session, gate="leak", decision="deny", mode="leak", key=key(leak))
+            say(f"refused: {leak}", "PreToolUse", "deny",
+                f"Refused: {leak}. This machine holds client-sensitive data; turning dumps, error reports or snapshots back "
+                f"on is the owner's to run, in their own terminal. Tell them what you needed it for.")
+            return 0
+        host = hostenv.host_install(command)
+        if host:
+            log(session, gate="venv", decision="deny", mode="venv", key=key(host))
+            say(f"refused: {host}", "PreToolUse", "deny",
+                f"Refused: {host}. Every project installs into its own virtual environment, never the host's development "
+                f"environment (the owner's rule). Python: `uv venv` once, then `uv add <pkg>` or `uv pip install <pkg>`, "
+                f"and run with `uv run` or .venv's python.")
             return 0
         cwd = ev.get("cwd") or os.getcwd()
         named = shell_protected(command, cwd)
@@ -921,22 +950,31 @@ def touched(session: str) -> dict[Path, set[str]]:
 
 def stop(ev: dict) -> int:
     session = ev.get("session_id", "")
-    blocks = []
+    blocks, leaked = [], []
     if not ev.get("stop_hook_active"):
+        extra = []
         for root, paths in touched(session).items():
             contract = load_contract(root)
+            if contract and not contract.get("broken"):
+                extra += [root / d for d in contract.get("dumps", []) if isinstance(d, str)]
             if not contract or contract.get("broken") or own_project(root):
                 continue
             for name, cmd in modes(contract, "stop", paths):
                 verdict, reason, _ = run_check(root, cmd, ev)
                 if verdict == "deny":
                     blocks.append(f"{root.name} · {name}: {reason}")
+        leaked = leaks.check(HOME, extra)
+        if leaked:
+            log(session, gate="leak", decision="found", mode="leak", text=" | ".join(leaked)[:500])
+            blocks.append("leak check (names, counts and settings only; report it to the owner, change nothing yourself):\n- "
+                          + "\n- ".join(leaked))
     refine = refinements(session)
     out: dict[str, Any] = {}
     if blocks:
         out.update(decision="block", reason="\n".join(blocks))
-    if refine:
-        out["systemMessage"] = "[adhere] refine? " + " | ".join(refine)
+    notes = ([f"leaks: {len(leaked)} new"] if leaked else []) + (["refine? " + " | ".join(refine)] if refine else [])
+    if notes:
+        out["systemMessage"] = "[adhere] " + " · ".join(notes)
     if out:
         print(json.dumps(out))
     return 0

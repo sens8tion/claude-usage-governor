@@ -92,6 +92,22 @@ and the hard stops are all set out there. This repository's own contract is `.cl
   by its name where the command runs in that repository) and may write it (a redirect, an interpreter, a copy, `sed -i`, a git
   command that rewrites the tree) goes to the owner's prompt. Behind that, the protected files a shell command could reach are
   fingerprinted before it runs; one changed without the prompt is sent back to the session after it (exit 2) and logged.
+- **Leak checks** (`leaks.py`; the owner, 9 Dec 2026: "new work can't generate new leaks. make it lightish"). Metadata only:
+  never a file's contents (the machine holds client-sensitive data); drift is reported, never fixed (admin is the owner's).
+  At a turn's end, at most once a minute across sessions: the registry settings fixed on 2026-12-09 (FullLiveReportsMax=0,
+  no LocalDumps key in HKLM or HKCU, WER Disabled=1, ClearPageFileAtShutdown=1, CrashDumpEnabled=3); new *.dmp/*.mdmp/*.hdmp
+  in %LOCALAPPDATA%\CrashDumps, %APPDATA%\BambuStudio\log and any folder a touched repository's contract lists as
+  `dumps = ["logs"]` (one level deep, names, counts and sizes); new VSS 8231 events (a shadow copy was made). Anything new
+  blocks the stop once, so the session tells the owner. A shell command that writes those settings or makes a dump or a
+  shadow copy (procdump, createdump, comsvcs MiniDump, faulthandler to a file, vssadmin create, powercfg /h on) is refused; an
+  edit whose code would do it goes to the owner. LiveKernelReports and Minidump cannot be listed without admin: their
+  settings stand in for them. State: <adhere home>/leaks.json.
+- **The venv rule** (`hostenv.py`; the owner, 9 Dec 2026: every project the governor governs installs into its own virtual
+  environment, never the host's development environment). A shell command that installs into the host is refused: bare
+  `pip install` with the host interpreter, `--user`/`--system`/`--break-system-packages`, `npm`/`pnpm -g`, `yarn global add`,
+  `gem install`, `cargo install` without `--root`, `go install` without GOBIN, `uv tool install`. Passes: `uv add/sync/run`,
+  `uv pip install`, a venv's own pip or python, an activated venv, `npm install` without -g. This repository's own tests run
+  with `.venv/Scripts/python -m pytest`.
 - A mode's `when` (file patterns) scopes its stop and prompt: they run only for a session that changed one of those files in
   the repository; with no `when`, any file but the contract counts. Running tests, landing or editing a contract alone does not.
 - **Traceability (light)**: a contract may declare threads, each a prefix and the repository's own files its statements live in,
