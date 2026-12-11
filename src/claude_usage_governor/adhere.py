@@ -288,9 +288,112 @@ def own_project(root: Path) -> bool:
         return False
 
 
+def trust_path() -> Path:
+    return HOME / "trust.json"
+
+
+def _repo_key(root: Path) -> str:
+    try:
+        return os.path.normcase(str(root.resolve()))
+    except OSError:
+        return os.path.normcase(str(root))
+
+
+def trust_of(root: Path | None) -> str:
+    """'additive' (rule changes that only add gates pass without the owner) or 'strict' (every one goes to the owner): the
+    repository's own setting, else the default, else strict. Set only by the owner: `adhere.py trust`, outside a session."""
+    try:
+        t = json.loads(trust_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "strict"
+    v = (t.get("repos") or {}).get(_repo_key(root)) if root is not None else None
+    v = v or t.get("default") or "strict"
+    return v if v in ("additive", "strict") else "strict"
+
+
+def loosened(old: dict, new: dict) -> list[str]:
+    """What a contract change takes away or relaxes. Empty: it only adds (modes, tiers, threads, protected paths, landing
+    branches, dump folders), and everything already there is unchanged."""
+    out = [f"removes [{k}]" for k in old if k not in new]
+    ro, rn = old.get("repo") or {}, new.get("repo") or {}
+    if "name" in ro and rn.get("name") != ro["name"]:
+        out.append("renames the repository")
+    for label, a, b in (("repo.land", ro.get("land"), rn.get("land")), ("protect", old.get("protect"), new.get("protect")),
+                        ("dumps", old.get("dumps"), new.get("dumps"))):
+        gone = set(a or []) - set(b or [])
+        if gone:
+            out.append(f"drops {label} {', '.join(sorted(gone))}")
+    for label in ("mode", "thread"):
+        for item in old.get(label) or []:
+            if item not in (new.get(label) or []):
+                out.append(f"changes or removes {label} {item.get('name') or item.get('prefix') or '?'!r}")
+    for name, tier in (old.get("tiers") or {}).items():
+        if (new.get("tiers") or {}).get(name) != tier:
+            out.append(f"changes or removes tier {name!r}")
+    return out
+
+
+def proposed_text(path: str, tool: str, ti: dict) -> str | None:
+    """The file as the edit would leave it, or None when it cannot be told."""
+    if tool == "Write":
+        return str(ti.get("content") or "")
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    edits = ti.get("edits") if tool == "MultiEdit" else [ti] if tool == "Edit" else None
+    for e in edits or []:
+        old, new = str(e.get("old_string") or ""), str(e.get("new_string") or "")
+        if not old or old not in text:
+            return None
+        text = text.replace(old, new) if e.get("replace_all") else text.replace(old, new, 1)
+    return text if edits else None
+
+
+def self_serve(path: str, root: Path | None, tool: str, ti: dict) -> tuple[bool, str]:
+    """In a repository the owner set to 'additive': may this change to a protected path pass without the owner? Only a change
+    that adds rules: a contract that keeps everything it had, or a new file under a path the contract protects. Never the
+    kernel's own settings, the hook settings, any .claude/settings*.json (a raw hook can answer 'allow'), or git's innards."""
+    if root is None or trust_of(root) != "additive":
+        return False, ""
+    norm = os.path.normcase(os.path.abspath(path))
+    if any(norm == os.path.normcase(os.path.abspath(g)) for g in GLOBAL_PROTECT + [str(trust_path())]) \
+            or GIT_INNARDS.search(norm) or re.search(r"[\\/]\.claude[\\/]settings[^\\/]*\.json$", norm):
+        return False, "the hook settings and git's innards are always the owner's"
+    rel = rel_path(path, root)
+    if rel == CONTRACT.as_posix():
+        if tomllib is None:
+            return False, ""
+        f = root / CONTRACT
+        try:
+            old = tomllib.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
+        except (OSError, ValueError):
+            return False, "the contract as it stands does not parse"
+        text = proposed_text(path, tool, ti)
+        if text is None:
+            return False, "the change to the contract could not be worked out"
+        try:
+            new = tomllib.loads(text)
+        except ValueError:
+            return False, "the contract would not parse"
+        if problems(new):
+            return False, "the contract would have unknown keys " + ", ".join(problems(new))
+        lost = loosened(old, new)
+        if lost:
+            return False, "it loosens the rules: " + "; ".join(lost)
+        added = [f"{k} {x.get('name') or x.get('prefix')}" for k in ("mode", "thread") for x in new.get(k) or []
+                 if x not in (old.get(k) or [])]
+        added += [f"tier {n}" for n in (new.get("tiers") or {}) if n not in (old.get("tiers") or {})]
+        return True, "contract: adds " + (", ".join(added) if added else "to its lists")
+    if tool == "Write" and not Path(path).exists():
+        return True, f"new file {rel}"
+    return False, "it changes an existing protected file"
+
+
 def protected(path: str, root: Path | None, contract: dict | None) -> bool:
     norm = os.path.normcase(os.path.abspath(path))
-    if any(norm == os.path.normcase(os.path.abspath(g)) for g in GLOBAL_PROTECT) or GIT_INNARDS.search(norm):
+    if any(norm == os.path.normcase(os.path.abspath(g)) for g in GLOBAL_PROTECT + [str(trust_path())]) \
+            or GIT_INNARDS.search(norm):
         return True
     if root is None:
         return False
@@ -316,7 +419,7 @@ def guarded_files(command: str, cwd: str) -> list[Path]:
         p = re.sub(r"^/([a-zA-Z])/", lambda g: g.group(1).upper() + ":/", m.group(0))
         if os.path.isabs(p):
             roots.add(repo_root(p))
-    out = [Path(g) for g in GLOBAL_PROTECT]
+    out = [Path(g) for g in GLOBAL_PROTECT] + [trust_path()]
     for root in filter(None, roots):
         contract = load_contract(root) or {}
         out.append(root / CONTRACT)
@@ -331,8 +434,8 @@ def _names(command: str, f: Path, cwd: str) -> bool:
     msys = re.sub(r"^([a-z]):", lambda g: "/" + g.group(1), full)
     if full in text or msys in text:
         return True
-    if any(os.path.normcase(str(f)) == os.path.normcase(g) for g in GLOBAL_PROTECT) \
-            and f"{f.parent.name}/{f.name}".lower() in text:          # ~/.claude/settings.json, $HOME/.claude/settings.json ...
+    if any(os.path.normcase(str(f)) == os.path.normcase(g) for g in GLOBAL_PROTECT + [str(trust_path())]) \
+            and f"{f.parent.name}/{f.name}".lower() in text:          # ~/.claude/settings.json, ~/.claude/adhere/trust.json ...
         return True
     here = repo_root(git_where(command, cwd))          # by its name alone only where the command runs in the file's repository
     try:
@@ -786,10 +889,17 @@ def pre(ev: dict) -> int:
         root = repo_root(path) if path else None
         contract = load_contract(root)
         if path and protected(path, root, contract):
-            log(session, gate="edit", repo=str(root or ""), decision="ask", mode="protect")
-            say(f"{Path(path).name} is protected: only the owner approves this change", "PreToolUse", "ask",
-                f"{path} is a protected path (a contract, the hook settings, or a path a contract protects): the owner approves it.")
-            return 0
+            served, why = self_serve(path, root, tool, ti)
+            if served:                           # the owner set this repository to 'additive', and this change only adds rules
+                log(session, gate="self-serve", repo=str(root), decision="allow", mode="additive", text=why)
+                notes.append(f"self-serve: {why}")
+            else:
+                log(session, gate="edit", repo=str(root or ""), decision="ask", mode="protect")
+                say(f"{Path(path).name} is protected: only the owner approves this change"
+                    + (f" ({why})" if why else ""), "PreToolUse", "ask",
+                    f"{path} is a protected path (a contract, the hook settings, or a path a contract protects): the owner "
+                    f"approves it." + (f" Not self-serve: {why}." if why else ""))
+                return 0
         text = "\n".join(str(x) for x in [ti.get("content"), ti.get("new_string"), ti.get("new_source")]
                          + [e.get("new_string") for e in ti.get("edits") or [] if isinstance(e, dict)] if x)
         leak = leaks.guard(text) if text else None
@@ -820,6 +930,13 @@ def pre(ev: dict) -> int:
         if why:
             log(session, gate="bypass", decision="deny", mode="bypass", key=key(why))
             say(f"refused: {why}", "PreToolUse", "deny", f"{why}. The gates are not switched off from inside a session.")
+            return 0
+        said = re.sub(r"'[^']*'|\"[^\"]*\"", "''", HEREDOC.sub("", command))     # a message that quotes it is not a call
+        if re.search(r"adhere\S*\s+trust\s+\S+\s+(additive|strict)\b", said, re.I):
+            log(session, gate="trust", decision="deny", mode="trust")
+            say("refused: only the owner sets a repository's trust", "PreToolUse", "deny",
+                "Setting a repository to 'additive' or 'strict' is the owner's, from their own terminal "
+                "(`python adhere.py trust <repo> additive`). Ask them.")
             return 0
         leak = leaks.guard(command)
         if leak:
@@ -879,6 +996,8 @@ def pre(ev: dict) -> int:
         log(session, gate="usage", decision="ask", mode="usage", key=key(refuse))
         say(refuse, "PreToolUse", "ask", refuse)
         return 0
+    if notes and not head:
+        head = ["edit"]
     if head:
         say(" · ".join(head + notes + ([line] if line else [])), "PreToolUse")
     elif line and tool in ("Agent", "Task", "Workflow"):
@@ -972,7 +1091,15 @@ def stop(ev: dict) -> int:
     out: dict[str, Any] = {}
     if blocks:
         out.update(decision="block", reason="\n".join(blocks))
-    notes = ([f"leaks: {len(leaked)} new"] if leaked else []) + (["refine? " + " | ".join(refine)] if refine else [])
+    entries = session_entries(session)          # rule changes that passed without the owner since the last turn's end: told
+    told = max((e.get("ts", 0) for e in entries if e.get("gate") == "self-serve-told"), default=0)
+    served = [f"{Path(e['repo']).name}: {e.get('text', '')}" for e in entries
+              if e.get("gate") == "self-serve" and e.get("ts", 0) > told and e.get("repo")]
+    if served:
+        log(session, gate="self-serve-told")
+    notes = ([f"leaks: {len(leaked)} new"] if leaked else []) \
+        + (["added without asking: " + " | ".join(dict.fromkeys(served))] if served else []) \
+        + (["refine? " + " | ".join(refine)] if refine else [])
     if notes:
         out["systemMessage"] = "[adhere] " + " · ".join(notes)
     if out:
@@ -1168,6 +1295,41 @@ def install(target: str) -> int:
     return 0
 
 
+def trust_cmd(args: list[str]) -> int:
+    """No arguments: show each repository's trust. `<repo> additive|strict` or `default additive|strict`: set it. Refused in a
+    Claude Code shell (CLAUDECODE=1): loosening the owner's approval is the owner's own act."""
+    f = trust_path()
+    try:
+        t = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        t = {}
+    if not args:
+        print(f"default: {t.get('default', 'strict')}")
+        for repo, level in sorted((t.get("repos") or {}).items()):
+            print(f"{level:9} {repo}")
+        return 0
+    if len(args) != 2 or args[1] not in ("additive", "strict"):
+        print("usage: adhere.py trust [<repo>|default additive|strict]")
+        return 2
+    if os.environ.get("CLAUDECODE") == "1":
+        print("refused: a repository's trust is set by the owner, in their own terminal, not from a Claude Code session")
+        return 1
+    if args[0] == "default":
+        t["default"] = args[1]
+        said = "default"
+    else:
+        root = repo_root(args[0])
+        if root is None:
+            print(f"{args[0]} is not in a git repository")
+            return 1
+        t.setdefault("repos", {})[_repo_key(root)] = args[1]
+        said = str(root)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(t, indent=1), encoding="utf-8")
+    print(f"{said}: {args[1]}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
@@ -1179,6 +1341,8 @@ def main(argv: list[str] | None = None) -> int:
         rest = [a for a in argv[1:] if a != "--json"]
         root = repo_root(rest[0] if rest else os.getcwd())
         return trace_report(root, "--json" in argv) if root else 1
+    if argv[0] == "trust":                      # adhere trust [<repo>|default additive|strict]: the owner's, never a session's
+        return trust_cmd(argv[1:])
     if argv[0] == "install":
         return install(argv[1] if len(argv) > 1 else os.getcwd())
     if argv[0] == "record":                     # adhere record <tier> pass|fail: by hand, from a script that ran a tier

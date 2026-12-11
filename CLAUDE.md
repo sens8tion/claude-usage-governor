@@ -92,6 +92,15 @@ and the hard stops are all set out there. This repository's own contract is `.cl
   by its name where the command runs in that repository) and may write it (a redirect, an interpreter, a copy, `sed -i`, a git
   command that rewrites the tree) goes to the owner's prompt. Behind that, the protected files a shell command could reach are
   fingerprinted before it runs; one changed without the prompt is sent back to the session after it (exit 2) and logged.
+- **Self-serve trust, per repository** (the owner, 11 Dec 2026: rule changes a session needs in order to follow the rules should
+  not each wait on the owner). `python adhere.py trust <repo> additive|strict` (or `trust default ...`; `trust` alone shows
+  them), run by the owner in their own terminal: refused with CLAUDECODE=1 and refused by the kernel from a session; the setting
+  lives in <adhere home>/trust.json, itself protected. Strict (the default): every protected change goes to the owner. Additive:
+  a contract change that only adds (new modes, tiers, threads, protected paths, landing branches, dump folders; everything
+  already there unchanged, the result parsing with no unknown keys), and a new file under a path the contract protects, pass
+  without the prompt, logged as gate=self-serve and listed once at the turn's end ("added without asking"). Still the
+  owner's: anything that removes or changes an existing rule, editing an existing protected file, any .claude/settings*.json
+  (a raw hook can answer "allow"), the global hook settings, git's innards, the trust file, and every hard stop.
 - **Leak checks** (`leaks.py`; the owner, 9 Dec 2026: "new work can't generate new leaks. make it lightish"). Metadata only:
   never a file's contents (the machine holds client-sensitive data); drift is reported, never fixed (admin is the owner's).
   At a turn's end, at most once a minute across sessions: the registry settings fixed on 2026-12-09 (FullLiveReportsMax=0,
